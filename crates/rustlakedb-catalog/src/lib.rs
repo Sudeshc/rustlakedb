@@ -477,6 +477,23 @@ pub struct RegisteredModelVersion {
     pub created_ms: u64,
 }
 
+/// Raft-persisted local user account storing ONLY salted RFC 5802 SCRAM-SHA-256 verifiers
+/// (never plaintext passwords!) for both PGWire `:5432` and Unified Console `/v1/auth/login` (Wave 43).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedUserAccount {
+    pub username: String,
+    pub role: String,
+    /// `"SYSTEM"` (admin/ops) or `"DATABASE"` (data access)
+    pub account_type: String,
+    pub enabled: bool,
+    pub salt_b64: String,
+    pub iterations: u32,
+    pub stored_key_b64: String,
+    pub server_key_b64: String,
+    pub created_by: String,
+    pub created_ms: u64,
+}
+
 /// Raft-persisted ML Feature View definition for point-in-time feature serving (Wave 42).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureViewDef {
@@ -531,6 +548,9 @@ pub struct PersistedGovernanceState {
     /// ML Feature Store views (Wave 42)
     #[serde(default)]
     pub feature_views: Vec<FeatureViewDef>,
+    /// Local user accounts with salted SCRAM-SHA-256 verifiers (Wave 43)
+    #[serde(default)]
+    pub users: Vec<PersistedUserAccount>,
 }
 
 /// Replicated governance mutation committed through the Raft WAL (Waves 29 + 40 + 42).
@@ -582,6 +602,12 @@ pub enum GovernanceOp {
         stage: String,
     },
     RegisterFeatureView(FeatureViewDef),
+    UpsertUser(PersistedUserAccount),
+    SetUserEnabled {
+        username: String,
+        enabled: bool,
+    },
+    DropUser(String),
 }
 
 /// Live Raft consensus telemetry exported to `/healthz` and Prometheus `/metrics`.
@@ -1821,6 +1847,22 @@ impl Catalog for InMemoryRaftCatalog {
             GovernanceOp::RegisterFeatureView(fv) => {
                 g.feature_views.retain(|x| x.name != fv.name);
                 g.feature_views.push(fv);
+            }
+            GovernanceOp::UpsertUser(acct) => {
+                g.users
+                    .retain(|u| !u.username.eq_ignore_ascii_case(&acct.username));
+                g.users.push(acct);
+            }
+            GovernanceOp::SetUserEnabled { username, enabled } => {
+                for u in &mut g.users {
+                    if u.username.eq_ignore_ascii_case(&username) {
+                        u.enabled = enabled;
+                    }
+                }
+            }
+            GovernanceOp::DropUser(username) => {
+                g.users
+                    .retain(|u| !u.username.eq_ignore_ascii_case(&username));
             }
         }
         self.persist_governance_locked(&g)?;

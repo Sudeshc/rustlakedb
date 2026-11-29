@@ -212,10 +212,44 @@ async fn handle_pg_stream<S: AsyncRead + AsyncWrite + Unpin>(
         }
         idx = after;
     }
-    let session = SessionContext::for_user(session_user.clone());
+    // Hydrate latest Raft governance state so dynamically created users work immediately on PGWire!
+    if let Ok(gov) = coord.catalog.get_governance().await {
+        coord.governance.hydrate_from_catalog(gov);
+    }
+    let raft_user = coord.governance.get_user(&session_user);
+    let session = if let Some(ref acct) = raft_user {
+        SessionContext::with_groups(&acct.username, &acct.role, vec![acct.role.clone()])
+    } else {
+        SessionContext::for_user(session_user.clone())
+    };
 
-    // 1b. Optional SCRAM-SHA-256 Authentication Challenge (RFC 5802 / PostgreSQL 16)
-    if let PgAuthConfig::ScramSha256(ref users) = *auth
+    // 1b. SCRAM-SHA-256 Authentication Challenge (RFC 5802 / PostgreSQL 16):
+    // Enforced automatically for any Raft-persisted user account (via salted PBKDF2/SCRAM verifier)
+    // OR whenever `PgAuthConfig::ScramSha256` (`RUSTLAKEDB_PASSWORD`) is configured!
+    if let Some(ref acct) = raft_user {
+        if !acct.enabled {
+            let mut err_buf = BytesMut::new();
+            write_error_response(
+                &mut err_buf,
+                "28P01",
+                &format!("user account \"{}\" is disabled", acct.username),
+            );
+            let _ = stream.write_all(&err_buf).await;
+            return Ok(());
+        }
+        if let Err(e) = perform_scram_auth_raft(&mut stream, acct).await {
+            coord.governance.record_audit(
+                &session_user,
+                "PGWIRE LOGIN",
+                "pgwire",
+                "DENIED (28P01)",
+            );
+            let mut err_buf = BytesMut::new();
+            write_error_response(&mut err_buf, "28P01", &e.to_string());
+            let _ = stream.write_all(&err_buf).await;
+            return Ok(());
+        }
+    } else if let PgAuthConfig::ScramSha256(ref users) = *auth
         && let Err(e) = perform_scram_auth(&mut stream, &session_user, users).await
     {
         let mut err_buf = BytesMut::new();
@@ -651,6 +685,86 @@ async fn perform_scram_auth<S: AsyncRead + AsyncWrite + Unpin>(
     let server_final = scram::scram_server_verify(&challenge, &client_final, expected_pw)?;
 
     // 6. Send AuthenticationSASLFinal (auth_type = 12, v=<server_signature>)
+    let mut fin = BytesMut::new();
+    fin.put_u8(b'R');
+    fin.put_i32((8 + server_final.len()) as i32);
+    fin.put_i32(12);
+    fin.put_slice(server_final.as_bytes());
+    stream.write_all(&fin).await?;
+    Ok(())
+}
+
+/// Performs RFC 5802 SCRAM-SHA-256 authentication directly against a Raft-persisted user's
+/// stored PBKDF2 `(salt, iterations, stored_key, server_key)` with ZERO plaintext passwords (Wave 43).
+async fn perform_scram_auth_raft<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    acct: &rustlakedb_catalog::PersistedUserAccount,
+) -> Result<()> {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+
+    let salt_vec = B64
+        .decode(&acct.salt_b64)
+        .map_err(|_| RustLakeError::Execution("corrupt SCRAM salt".into()))?;
+    let stored_vec = B64
+        .decode(&acct.stored_key_b64)
+        .map_err(|_| RustLakeError::Execution("corrupt SCRAM stored_key".into()))?;
+    let server_vec = B64
+        .decode(&acct.server_key_b64)
+        .map_err(|_| RustLakeError::Execution("corrupt SCRAM server_key".into()))?;
+    let salt: [u8; 16] = salt_vec
+        .try_into()
+        .map_err(|_| RustLakeError::Execution("invalid SCRAM salt length".into()))?;
+    let stored_key: [u8; 32] = stored_vec
+        .try_into()
+        .map_err(|_| RustLakeError::Execution("invalid SCRAM stored_key length".into()))?;
+    let server_key: [u8; 32] = server_vec
+        .try_into()
+        .map_err(|_| RustLakeError::Execution("invalid SCRAM server_key length".into()))?;
+
+    let mech = b"SCRAM-SHA-256\0\0";
+    let mut sasl_init = BytesMut::new();
+    sasl_init.put_u8(b'R');
+    sasl_init.put_i32((8 + mech.len()) as i32);
+    sasl_init.put_i32(10);
+    sasl_init.put_slice(mech);
+    stream.write_all(&sasl_init).await?;
+
+    let tag = stream.read_u8().await?;
+    if tag != b'p' {
+        return Err(RustLakeError::Execution("expected SASLInitialResponse ('p')".into()));
+    }
+    let len = stream.read_i32().await?;
+    let mut body = vec![0u8; (len - 4).max(0) as usize];
+    stream.read_exact(&mut body).await?;
+    let (chosen_mech, mut pos) = read_cstr(&body, 0);
+    if chosen_mech != "SCRAM-SHA-256" {
+        return Err(RustLakeError::Execution(format!(
+            "unsupported SASL mechanism '{chosen_mech}'"
+        )));
+    }
+    let resp_len = read_i32(&body, &mut pos).max(0) as usize;
+    let client_first = String::from_utf8_lossy(&body[pos..pos + resp_len]).to_string();
+
+    let challenge = scram::scram_server_first_with_salt(&client_first, salt, acct.iterations)?;
+    let mut cont = BytesMut::new();
+    cont.put_u8(b'R');
+    cont.put_i32((8 + challenge.server_first_message.len()) as i32);
+    cont.put_i32(11);
+    cont.put_slice(challenge.server_first_message.as_bytes());
+    stream.write_all(&cont).await?;
+
+    let tag2 = stream.read_u8().await?;
+    if tag2 != b'p' {
+        return Err(RustLakeError::Execution("expected SASLResponse ('p')".into()));
+    }
+    let len2 = stream.read_i32().await?;
+    let mut body2 = vec![0u8; (len2 - 4).max(0) as usize];
+    stream.read_exact(&mut body2).await?;
+    let client_final = String::from_utf8_lossy(&body2).to_string();
+
+    let server_final =
+        scram::scram_server_verify_stored(&challenge, &client_final, &stored_key, &server_key)?;
     let mut fin = BytesMut::new();
     fin.put_u8(b'R');
     fin.put_i32((8 + server_final.len()) as i32);

@@ -126,6 +126,95 @@ pub fn scram_server_verify(
     Ok(format!("v={}", B64.encode(server_sig)))
 }
 
+/// Parses `client-first-message` using a pre-stored user salt & iteration count (Raft `PersistedUserAccount`, Wave 43).
+pub fn scram_server_first_with_salt(
+    client_first: &str,
+    salt: [u8; 16],
+    iterations: u32,
+) -> Result<ScramServerChallenge> {
+    let bare = client_first
+        .strip_prefix("n,,")
+        .or_else(|| client_first.strip_prefix("y,,"))
+        .unwrap_or(client_first)
+        .to_string();
+
+    let mut client_nonce = None;
+    for part in bare.split(',') {
+        if let Some(r) = part.strip_prefix("r=") {
+            client_nonce = Some(r.to_string());
+        }
+    }
+    let c_nonce = client_nonce
+        .ok_or_else(|| RustLakeError::Execution("SCRAM-SHA-256 missing client nonce".into()))?;
+
+    let rng = SystemRandom::new();
+    let mut s_nonce_bytes = [0u8; 18];
+    rng.fill(&mut s_nonce_bytes)
+        .map_err(|_| RustLakeError::Execution("RNG error generating SCRAM nonce".into()))?;
+
+    let full_nonce = format!("{c_nonce}{}", B64.encode(s_nonce_bytes));
+    let server_first_message = format!(
+        "r={full_nonce},s={},i={iterations}",
+        B64.encode(salt)
+    );
+
+    Ok(ScramServerChallenge {
+        full_nonce,
+        salt,
+        server_first_message,
+        client_first_bare: bare,
+    })
+}
+
+/// Verifies `client-final-message` directly against stored RFC 5802 `(stored_key, server_key)`
+/// without needing any plaintext password on the server (Wave 43)!
+pub fn scram_server_verify_stored(
+    challenge: &ScramServerChallenge,
+    client_final: &str,
+    stored_key: &[u8; 32],
+    server_key: &[u8; 32],
+) -> Result<String> {
+    let (without_proof, proof_b64) = client_final
+        .rsplit_once(",p=")
+        .ok_or_else(|| RustLakeError::Execution("SCRAM-SHA-256 missing client proof".into()))?;
+    let mut got_nonce = None;
+    for part in without_proof.split(',') {
+        if let Some(r) = part.strip_prefix("r=") {
+            got_nonce = Some(r);
+        }
+    }
+    if got_nonce != Some(challenge.full_nonce.as_str()) {
+        return Err(RustLakeError::Execution("SCRAM-SHA-256 nonce mismatch".into()));
+    }
+    let client_proof = B64
+        .decode(proof_b64)
+        .map_err(|_| RustLakeError::Execution("SCRAM-SHA-256 invalid base64 proof".into()))?;
+    if client_proof.len() != 32 {
+        return Err(RustLakeError::Execution("SCRAM-SHA-256 invalid proof length".into()));
+    }
+    let auth_message = format!(
+        "{},{},{}",
+        challenge.client_first_bare, challenge.server_first_message, without_proof
+    );
+    let client_signature = hmac_sha256(stored_key, auth_message.as_bytes());
+    let mut recovered_client_key = [0u8; 32];
+    for i in 0..32 {
+        recovered_client_key[i] = client_proof[i] ^ client_signature[i];
+    }
+    let recovered_stored = sha256(&recovered_client_key);
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= recovered_stored[i] ^ stored_key[i];
+    }
+    if diff != 0 {
+        return Err(RustLakeError::Execution(
+            "password authentication failed (SCRAM-SHA-256)".into(),
+        ));
+    }
+    let server_sig = hmac_sha256(server_key, auth_message.as_bytes());
+    Ok(format!("v={}", B64.encode(server_sig)))
+}
+
 /// Client-side SCRAM-SHA-256 proof builder (used by `PgTestClient::connect_scram` and tests).
 pub fn scram_client_final(
     client_first_bare: &str,

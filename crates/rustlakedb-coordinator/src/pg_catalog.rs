@@ -28,6 +28,7 @@ pub async fn try_handle_pg_compat(
             || param == "models"
             || param == "feature views"
             || param == "views"
+            || param == "users"
             || param == "external catalogs"
             || param.starts_with("snapshots")
             || param.starts_with("tags")

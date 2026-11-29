@@ -1,17 +1,19 @@
 // Copyright (C) 2026 Sudeshc
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+use base64::engine::general_purpose::{STANDARD as B64STD, URL_SAFE_NO_PAD as B64URL};
 use base64::Engine;
 use parking_lot::RwLock;
+use ring::digest::{digest, SHA256};
 use ring::hmac;
-use ring::rand::SystemRandom;
+use ring::pbkdf2;
+use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{
     KeyPair, RsaKeyPair, RsaPublicKeyComponents, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256,
 };
 use rustlakedb_catalog::{
     ExternalCatalogConfig, FeatureViewDef, PersistedAccessEntry, PersistedAuditEntry,
-    PersistedTagMaskingRule, RegisteredModelVersion, TableCommitProposal,
+    PersistedTagMaskingRule, PersistedUserAccount, RegisteredModelVersion, TableCommitProposal,
 };
 use rustlakedb_common::{Result, RustLakeError};
 use rustlakedb_protocol::{FilterExpr, RowBatch, ScalarValue};
@@ -175,6 +177,10 @@ pub struct GovernanceState {
     models: RwLock<Vec<RegisteredModelVersion>>,
     /// Raft-persisted ML Feature Store views (Wave 42)
     feature_views: RwLock<Vec<FeatureViewDef>>,
+    /// Raft-persisted local user accounts with salted SCRAM-SHA-256 verifiers (Wave 43)
+    users: RwLock<HashMap<String, PersistedUserAccount>>,
+    /// Fallback CSPRNG signing secret for `/v1/auth/login` JWTs when `RUSTLAKEDB_JWT_SECRET` is unset
+    ephemeral_jwt_secret: String,
     /// Ring buffer for `system.query_history`
     query_history: RwLock<VecDeque<QueryHistoryEntry>>,
     /// Ring buffer for `system.audit_log`
@@ -245,6 +251,12 @@ impl Default for GovernanceState {
             external_catalogs: RwLock::new(HashMap::new()),
             models: RwLock::new(Vec::new()),
             feature_views: RwLock::new(Vec::new()),
+            users: RwLock::new(HashMap::new()),
+            ephemeral_jwt_secret: {
+                let mut raw = [0u8; 32];
+                let _ = SystemRandom::new().fill(&mut raw);
+                B64URL.encode(raw)
+            },
             query_history: RwLock::new(VecDeque::with_capacity(512)),
             audit_log: RwLock::new(VecDeque::with_capacity(512)),
             access_history: RwLock::new(VecDeque::with_capacity(512)),
@@ -562,6 +574,140 @@ impl GovernanceState {
         out
     }
 
+    // ---- Wave 43: Self-Contained User Management (Salted RFC 5802 SCRAM-SHA-256 Verifiers) ----
+
+    /// Derives `(salt_b64, iterations, stored_key_b64, server_key_b64)` via PBKDF2-HMAC-SHA256.
+    /// Zero plaintext passwords are stored in RAM, Raft WAL, or `governance.json`!
+    pub fn derive_scram_verifier(password: &str) -> (String, u32, String, String) {
+        let iterations: u32 = 4096;
+        let mut salt = [0u8; 16];
+        let _ = SystemRandom::new().fill(&mut salt);
+        let mut salted_pw = [0u8; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            std::num::NonZeroU32::new(iterations).unwrap(),
+            &salt,
+            password.as_bytes(),
+            &mut salted_pw,
+        );
+        let ck_key = hmac::Key::new(hmac::HMAC_SHA256, &salted_pw);
+        let client_key = hmac::sign(&ck_key, b"Client Key");
+        let stored_key = digest(&SHA256, client_key.as_ref());
+        let server_key = hmac::sign(&ck_key, b"Server Key");
+        (
+            B64STD.encode(salt),
+            iterations,
+            B64STD.encode(stored_key.as_ref()),
+            B64STD.encode(server_key.as_ref()),
+        )
+    }
+
+    pub fn upsert_user(&self, acct: PersistedUserAccount) {
+        self.roles.write().insert(acct.role.clone());
+        self.roles.write().insert(acct.username.clone());
+        if !acct.username.eq_ignore_ascii_case(&acct.role) {
+            self.grant_role_to_role(&acct.role, &acct.username);
+        }
+        self.users
+            .write()
+            .insert(acct.username.to_lowercase(), acct);
+    }
+
+    pub fn get_user(&self, username: &str) -> Option<PersistedUserAccount> {
+        self.users.read().get(&username.to_lowercase()).cloned()
+    }
+
+    pub fn set_user_enabled(&self, username: &str, enabled: bool) -> bool {
+        if let Some(u) = self.users.write().get_mut(&username.to_lowercase()) {
+            u.enabled = enabled;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn drop_user(&self, username: &str) -> bool {
+        self.users
+            .write()
+            .remove(&username.to_lowercase())
+            .is_some()
+    }
+
+    pub fn list_users_redacted(&self) -> Vec<serde_json::Value> {
+        let mut list: Vec<PersistedUserAccount> = self.users.read().values().cloned().collect();
+        list.sort_by(|a, b| a.username.cmp(&b.username));
+        list.into_iter()
+            .map(|u| {
+                serde_json::json!({
+                    "username": u.username,
+                    "role": u.role,
+                    "account_type": u.account_type,
+                    "enabled": u.enabled,
+                    "created_by": u.created_by,
+                    "created_ms": u.created_ms,
+                })
+            })
+            .collect()
+    }
+
+    /// Verifies `(username, password)` in constant time against the stored PBKDF2/SCRAM verifier.
+    pub fn verify_user_password(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<PersistedUserAccount> {
+        let acct = self.get_user(username).ok_or_else(|| {
+            RustLakeError::Execution(format!("authentication failed for user '{username}'"))
+        })?;
+        if !acct.enabled {
+            return Err(RustLakeError::Execution(format!(
+                "user account '{username}' is disabled"
+            )));
+        }
+        let salt = B64STD
+            .decode(&acct.salt_b64)
+            .map_err(|_| RustLakeError::Execution("corrupt user salt".into()))?;
+        let expected_stored = B64STD
+            .decode(&acct.stored_key_b64)
+            .map_err(|_| RustLakeError::Execution("corrupt user verifier".into()))?;
+        let mut salted_pw = [0u8; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            std::num::NonZeroU32::new(acct.iterations.max(1)).unwrap(),
+            &salt,
+            password.as_bytes(),
+            &mut salted_pw,
+        );
+        let ck_key = hmac::Key::new(hmac::HMAC_SHA256, &salted_pw);
+        let client_key = hmac::sign(&ck_key, b"Client Key");
+        let got_stored = digest(&SHA256, client_key.as_ref());
+        if expected_stored.len() != got_stored.as_ref().len() {
+            return Err(RustLakeError::Execution("invalid password".into()));
+        }
+        let mut diff = 0u8;
+        for (a, b) in expected_stored.iter().zip(got_stored.as_ref().iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Err(RustLakeError::Execution(format!(
+                "authentication failed for user '{username}'"
+            )));
+        }
+        Ok(acct)
+    }
+
+    /// Returns the configured HS256 JWT secret, or the coordinator's fallback CSPRNG secret for `/v1/auth/login`.
+    pub fn effective_jwt_secret(&self) -> String {
+        self.jwt_secret
+            .read()
+            .clone()
+            .unwrap_or_else(|| self.ephemeral_jwt_secret.clone())
+    }
+
+    pub fn issue_user_jwt(&self, acct: &PersistedUserAccount) -> String {
+        sign_jwt_hs256(&self.effective_jwt_secret(), &acct.username, &acct.role)
+    }
+
     pub fn record_access(
         &self,
         query_id: &str,
@@ -824,7 +970,9 @@ impl GovernanceState {
             })
             .collect();
         let tag_masking_policies = self.tag_masking_policies.read().clone();
+        let users = self.list_users_redacted();
         serde_json::json!({
+            "users": users,
             "roles": roles,
             "role_memberships": role_memberships,
             "grants": grants,
@@ -965,6 +1113,13 @@ impl GovernanceState {
         }
         if !snap.feature_views.is_empty() {
             *self.feature_views.write() = snap.feature_views;
+        }
+        if !snap.users.is_empty() {
+            let mut umap = self.users.write();
+            umap.clear();
+            for u in snap.users {
+                umap.insert(u.username.to_lowercase(), u);
+            }
         }
     }
 

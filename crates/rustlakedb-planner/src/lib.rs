@@ -290,6 +290,24 @@ pub enum PlannedCommand {
         query_sql: String,
     },
     ShowFeatureViews,
+    /// Self-contained user management DDL (`CREATE USER`, `ALTER USER`, `DROP USER`, `SHOW USERS`, Wave 43).
+    CreateUser {
+        username: String,
+        password: String,
+        role: String,
+        account_type: String,
+    },
+    AlterUser {
+        username: String,
+        password: Option<String>,
+        role: Option<String>,
+        enabled: Option<bool>,
+    },
+    DropUser {
+        username: String,
+        if_exists: bool,
+    },
+    ShowUsers,
     ShowTables,
     ShowQueries,
     InformationSchemaTables,
@@ -366,6 +384,18 @@ impl DistributedPlanner {
         }
         if upper == "SHOW FEATURE VIEWS" {
             return Ok(PlannedCommand::ShowFeatureViews);
+        }
+        if upper == "SHOW USERS" {
+            return Ok(PlannedCommand::ShowUsers);
+        }
+        if upper.starts_with("CREATE USER ") {
+            return parse_create_user(trimmed);
+        }
+        if upper.starts_with("ALTER USER ") {
+            return parse_alter_user(trimmed);
+        }
+        if upper.starts_with("DROP USER ") {
+            return parse_drop_user(trimmed);
         }
         if upper.starts_with("CREATE MODEL ") || upper.starts_with("REGISTER MODEL ") {
             return parse_register_model(trimmed);
@@ -5112,5 +5142,140 @@ fn parse_asof_join(sql: &str) -> Result<PlannedCommand> {
         select_items,
         order_by_col,
         limit,
+    })
+}
+
+/// Parses `CREATE USER <name> [WITH] PASSWORD '<pw>' [ROLE <role>] [TYPE SYSTEM|DATABASE]` (Wave 43).
+fn parse_create_user(sql: &str) -> Result<PlannedCommand> {
+    let rest = sql["CREATE USER ".len()..].trim();
+    let username = rest
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| RustLakeError::SqlParse("CREATE USER requires username".into()))?
+        .trim_matches('"')
+        .to_string();
+    let u = rest.to_uppercase();
+    let pw_pos = u
+        .find("PASSWORD ")
+        .ok_or_else(|| RustLakeError::SqlParse("CREATE USER requires WITH PASSWORD '<pw>'".into()))?;
+    let pw_tail = rest[pw_pos + "PASSWORD ".len()..].trim();
+    let pw_q = pw_tail
+        .strip_prefix('\'')
+        .ok_or_else(|| RustLakeError::SqlParse("PASSWORD must be single-quoted".into()))?;
+    let pw_end = pw_q
+        .find('\'')
+        .ok_or_else(|| RustLakeError::SqlParse("unterminated PASSWORD literal".into()))?;
+    let password = pw_q[..pw_end].to_string();
+    if password.is_empty() {
+        return Err(RustLakeError::SqlParse("PASSWORD cannot be empty".into()));
+    }
+    let after_pw = &pw_q[pw_end + 1..];
+    let au = after_pw.to_uppercase();
+    let account_type = if let Some(tp) = au.find(" TYPE ") {
+        after_pw[tp + " TYPE ".len()..]
+            .split_whitespace()
+            .next()
+            .unwrap_or("DATABASE")
+            .trim_matches('\'')
+            .trim_matches('"')
+            .to_uppercase()
+    } else if au.contains(" SUPERUSER") || au.contains(" SYSTEM") {
+        "SYSTEM".into()
+    } else {
+        "DATABASE".into()
+    };
+    let role = if let Some(rp) = au.find(" ROLE ") {
+        after_pw[rp + " ROLE ".len()..]
+            .split_whitespace()
+            .next()
+            .unwrap_or(&username)
+            .trim_matches('\'')
+            .trim_matches('"')
+            .to_string()
+    } else if account_type == "SYSTEM" {
+        "SECURITYADMIN".into()
+    } else {
+        username.clone()
+    };
+    Ok(PlannedCommand::CreateUser {
+        username,
+        password,
+        role,
+        account_type: if account_type == "SYSTEM" {
+            "SYSTEM".into()
+        } else {
+            "DATABASE".into()
+        },
+    })
+}
+
+/// Parses `ALTER USER <name> [WITH PASSWORD '<pw>'] [SET ROLE <role>] [ENABLE|DISABLE]` (Wave 43).
+fn parse_alter_user(sql: &str) -> Result<PlannedCommand> {
+    let rest = sql["ALTER USER ".len()..].trim();
+    let username = rest
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| RustLakeError::SqlParse("ALTER USER requires username".into()))?
+        .trim_matches('"')
+        .to_string();
+    let tail = rest[username.len()..].trim();
+    let tu = tail.to_uppercase();
+    let password = if let Some(pp) = tu.find("PASSWORD ") {
+        let ptail = tail[pp + "PASSWORD ".len()..].trim();
+        let pq = ptail
+            .strip_prefix('\'')
+            .ok_or_else(|| RustLakeError::SqlParse("PASSWORD must be single-quoted".into()))?;
+        let pend = pq
+            .find('\'')
+            .ok_or_else(|| RustLakeError::SqlParse("unterminated PASSWORD literal".into()))?;
+        Some(pq[..pend].to_string())
+    } else {
+        None
+    };
+    let role = if let Some(rp) = tu.find("SET ROLE ") {
+        tail[rp + "SET ROLE ".len()..]
+            .split_whitespace()
+            .next()
+            .map(|s| s.trim_matches('\'').trim_matches('"').to_string())
+    } else {
+        None
+    };
+    let enabled = if tu.contains("DISABLE") {
+        Some(false)
+    } else if tu.contains("ENABLE") {
+        Some(true)
+    } else {
+        None
+    };
+    if password.is_none() && role.is_none() && enabled.is_none() {
+        return Err(RustLakeError::SqlParse(
+            "ALTER USER requires PASSWORD, SET ROLE, ENABLE, or DISABLE".into(),
+        ));
+    }
+    Ok(PlannedCommand::AlterUser {
+        username,
+        password,
+        role,
+        enabled,
+    })
+}
+
+/// Parses `DROP USER [IF EXISTS] <name>` (Wave 43).
+fn parse_drop_user(sql: &str) -> Result<PlannedCommand> {
+    let rest = sql["DROP USER ".len()..].trim();
+    let (if_exists, tail) = if rest.to_uppercase().starts_with("IF EXISTS ") {
+        (true, rest["IF EXISTS ".len()..].trim())
+    } else {
+        (false, rest)
+    };
+    let username = tail
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| RustLakeError::SqlParse("DROP USER requires username".into()))?
+        .trim_matches('"')
+        .to_string();
+    Ok(PlannedCommand::DropUser {
+        username,
+        if_exists,
     })
 }

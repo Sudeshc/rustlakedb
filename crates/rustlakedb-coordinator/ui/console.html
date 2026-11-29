@@ -318,10 +318,18 @@ canvas.spark { width: 100%; height: 110px; display: block; }
     <button class="nav-btn" data-ws="metrics" onclick="switchWs('metrics')">&#9776; Live Prometheus SLIs</button>
   </nav>
   <div class="sidebar-footer">
-    <div>Session Identity</div>
-    <input id="sessUser" value="postgres" placeholder="User (e.g. postgres)" title="Fallback SQL user"/>
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <span>Session Identity</span>
+      <span id="authBadge" style="color:#34d399;font-weight:600">postgres</span>
+    </div>
+    <input id="sessUser" value="postgres" placeholder="Username" title="SQL / Login username"/>
+    <input id="sessPass" type="password" placeholder="Password (for Sign In)" title="Password for /v1/auth/login"/>
+    <div style="display:flex;gap:4px">
+      <button class="btn sm green" style="flex:1;justify-content:center" onclick="consoleLogin()">Sign In</button>
+      <button class="btn sm sec" onclick="consoleLogout()">Reset</button>
+    </div>
     <input id="sessBranch" value="main" placeholder="Iceberg Branch" title="Active Iceberg branch"/>
-    <input id="sessJwt" type="password" placeholder="Optional Bearer JWT..." title="OIDC/HS256 Bearer Token"/>
+    <input id="sessJwt" type="password" placeholder="Bearer JWT (auto on Sign In)" title="OIDC/HS256 Bearer Token"/>
     <div style="margin-top:4px;line-height:1.4">
       PG v3 (:5432) &bull; Arrow Flight SQL (:8815) &bull; Iceberg REST (:8181)
     </div>
@@ -482,22 +490,99 @@ canvas.spark { width: 100%; height: 110px; display: block; }
     </div>
   </section>
 
-  <!-- 5. GOVERNANCE, RBAC, LINEAGE & COMPLIANCE -->
+  <!-- 5. GOVERNANCE, USERS, RBAC, LINEAGE & COMPLIANCE -->
   <section class="workspace" id="ws-governance">
     <div class="tabs">
-      <button class="tab active" data-gtab="rbac" onclick="switchGovTab('rbac')">Roles, Grants &amp; Policies</button>
+      <button class="tab active" data-gtab="users" onclick="switchGovTab('users')">Users &amp; System Admins</button>
+      <button class="tab" data-gtab="rbac" onclick="switchGovTab('rbac')">Roles, Grants &amp; Policies</button>
       <button class="tab" data-gtab="audit" onclick="switchGovTab('audit')">Audit Log (42501/403)</button>
       <button class="tab" data-gtab="access" onclick="switchGovTab('access')">Access History (Column Lineage)</button>
       <button class="tab" data-gtab="lineage" onclick="switchGovTab('lineage')">Table Data Lineage</button>
     </div>
-    <div id="gtab-rbac">
+    <div id="govFeedback" style="margin-bottom:10px;font-family:var(--mono);font-size:12px;color:#34d399"></div>
+
+    <div id="gtab-users">
       <div class="grid-2">
-        <div class="card"><div class="card-header"><h3 class="card-title">Roles &amp; Transitive Hierarchy</h3></div><div id="govRoles"></div></div>
-        <div class="card"><div class="card-header"><h3 class="card-title">Table, Schema &amp; Column Grants</h3></div><div class="table-wrap" id="govGrants"></div></div>
+        <div class="card">
+          <div class="card-header"><h3 class="card-title">+ Create System Admin or Database User</h3></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <input class="inp" id="newUserName" placeholder="Username (e.g. alice)"/>
+            <input class="inp" id="newUserPass" type="password" placeholder="Password (SCRAM-SHA-256)"/>
+            <select class="inp" id="newUserType" onchange="onUserTypeChange()">
+              <option value="DATABASE">DATABASE User (Data Access)</option>
+              <option value="SYSTEM">SYSTEM Admin (Ops &amp; Governance)</option>
+            </select>
+            <input class="inp" id="newUserRole" placeholder="Role (e.g. finance_reader)"/>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:10px;align-items:center">
+            <button class="btn green" onclick="createUserUi()">Create User</button>
+            <span style="font-size:11px;color:var(--muted)">Persisted via Raft with salted PBKDF2/SCRAM-SHA-256 verifiers (works on Console &amp; PGWire :5432).</span>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header"><h3 class="card-title">User Directory (system.users)</h3><span class="pill blue" id="userCountPill">0 users</span></div>
+          <div class="table-wrap" id="govUsersTable"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="gtab-rbac" style="display:none">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header"><h3 class="card-title">Manage Roles &amp; Hierarchy</h3></div>
+          <div style="display:flex;gap:6px;margin-bottom:8px">
+            <input class="inp" id="newRoleName" placeholder="New role name (e.g. analyst)" style="flex:1"/>
+            <button class="btn sm green" onclick="createRoleUi()">+ Create Role</button>
+          </div>
+          <div style="display:flex;gap:6px;margin-bottom:12px">
+            <input class="inp" id="hierParent" placeholder="Parent role" style="flex:1"/>
+            <input class="inp" id="hierChild" placeholder="Child role / user" style="flex:1"/>
+            <button class="btn sm" onclick="grantRoleHierUi()">Grant Role</button>
+          </div>
+          <div id="govRoles"></div>
+        </div>
+        <div class="card">
+          <div class="card-header"><h3 class="card-title">Grant / Revoke Database Privileges</h3></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-bottom:8px">
+            <input class="inp" id="grRole" placeholder="Role / User"/>
+            <select class="inp" id="grPriv"><option>SELECT</option><option>INSERT</option><option>UPDATE</option><option>DELETE</option><option>ALL</option></select>
+            <select class="inp" id="grScope">
+              <option value="TABLE">ON TABLE</option>
+              <option value="COLUMNS">ON COLUMNS</option>
+              <option value="SCHEMA">ON SCHEMA</option>
+              <option value="DATABASE">ON DATABASE</option>
+            </select>
+            <input class="inp" id="grTarget" placeholder="Table or Schema name" style="grid-column:span 2"/>
+            <input class="inp" id="grCols" placeholder="Cols (c1,c2 if COLUMNS)"/>
+          </div>
+          <div style="display:flex;gap:6px;margin-bottom:10px">
+            <button class="btn sm green" onclick="grantPrivUi(false)">Grant Privilege</button>
+            <button class="btn sm red" onclick="grantPrivUi(true)">Revoke Privilege</button>
+          </div>
+          <div class="table-wrap" id="govGrants"></div>
+        </div>
       </div>
       <div class="grid-2">
-        <div class="card"><div class="card-header"><h3 class="card-title">Row-Level Security &amp; Column Masking</h3></div><div class="table-wrap" id="govPolicies"></div></div>
-        <div class="card"><div class="card-header"><h3 class="card-title">Tag-Based ABAC Masking &amp; Table Tags</h3></div><div class="table-wrap" id="govTags"></div></div>
+        <div class="card">
+          <div class="card-header"><h3 class="card-title">Row-Level Security &amp; Column Masking</h3></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px">
+            <input class="inp" id="rlsName" placeholder="Policy name (e.g. us_only)"/>
+            <input class="inp" id="rlsRole" placeholder="Role"/>
+            <input class="inp" id="rlsTable" placeholder="Table name"/>
+            <input class="inp" id="rlsPred" placeholder="Predicate (e.g. region = 'us-east')"/>
+          </div>
+          <button class="btn sm" style="margin-bottom:10px" onclick="createRlsUi()">+ Add RLS Policy</button>
+          <div class="table-wrap" id="govPolicies"></div>
+        </div>
+        <div class="card">
+          <div class="card-header"><h3 class="card-title">Tag-Based ABAC Masking &amp; Table Tags</h3></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px">
+            <input class="inp" id="tagTable" placeholder="Table name"/>
+            <input class="inp" id="tagKv" placeholder="Tag key=val (e.g. pii=true)"/>
+          </div>
+          <button class="btn sm" style="margin-bottom:10px" onclick="setTableTagUi()">+ Set Table Tag</button>
+          <div class="table-wrap" id="govTags"></div>
+        </div>
       </div>
     </div>
     <div id="gtab-audit" style="display:none">
@@ -657,10 +742,119 @@ function switchWs(name) {
   refreshActiveWorkspace(name);
 }
 function switchGovTab(tab) {
-  ['rbac','audit','access','lineage'].forEach(t => {
+  ['users','rbac','audit','access','lineage'].forEach(t => {
     document.getElementById('gtab-' + t).style.display = (t === tab) ? 'block' : 'none';
   });
   document.querySelectorAll('[data-gtab]').forEach(b => b.classList.toggle('active', b.dataset.gtab === tab));
+}
+async function consoleLogin() {
+  const username = document.getElementById('sessUser').value.trim();
+  const password = document.getElementById('sessPass').value;
+  if (!username || !password) return;
+  const r = await fetch('/v1/auth/login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password })
+  });
+  const d = await r.json();
+  if (!r.ok || d.error) {
+    document.getElementById('authBadge').style.color = '#f87171';
+    document.getElementById('authBadge').textContent = 'Login failed';
+    return;
+  }
+  document.getElementById('sessJwt').value = d.token || '';
+  document.getElementById('sessPass').value = '';
+  document.getElementById('authBadge').style.color = '#34d399';
+  document.getElementById('authBadge').textContent = d.username + ' (' + d.role + ')';
+  refreshAll();
+}
+function consoleLogout() {
+  document.getElementById('sessJwt').value = '';
+  document.getElementById('sessPass').value = '';
+  document.getElementById('sessUser').value = 'postgres';
+  document.getElementById('authBadge').style.color = '#34d399';
+  document.getElementById('authBadge').textContent = 'postgres';
+  refreshAll();
+}
+function onUserTypeChange() {
+  const t = document.getElementById('newUserType').value;
+  const roleInp = document.getElementById('newUserRole');
+  if (t === 'SYSTEM' && !roleInp.value.trim()) roleInp.value = 'SECURITYADMIN';
+  else if (t === 'DATABASE' && roleInp.value.trim() === 'SECURITYADMIN') roleInp.value = '';
+}
+async function runGovSql(sql) {
+  const r = await fetch('/v1/sql', {
+    method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ sql, user: currentUser(), branch: currentBranch() })
+  });
+  const d = await r.json();
+  const fb = document.getElementById('govFeedback');
+  if (d.error) { fb.style.color = '#f87171'; fb.textContent = 'ERROR: ' + d.error; }
+  else { fb.style.color = '#34d399'; fb.textContent = 'OK: ' + (d.command_tag || 'Executed'); }
+  refreshGovernance();
+}
+async function createUserUi() {
+  const u = document.getElementById('newUserName').value.trim();
+  const p = document.getElementById('newUserPass').value;
+  const t = document.getElementById('newUserType').value;
+  const role = document.getElementById('newUserRole').value.trim() || (t === 'SYSTEM' ? 'SECURITYADMIN' : u);
+  if (!u || !p) return;
+  await runGovSql("CREATE USER " + u + " WITH PASSWORD '" + p.replace(/'/g, "''") + "' ROLE " + role + " TYPE " + t + ";");
+  document.getElementById('newUserName').value = '';
+  document.getElementById('newUserPass').value = '';
+}
+async function toggleUserEnabledUi(u, currentlyEnabled) {
+  await runGovSql("ALTER USER " + u + " " + (currentlyEnabled ? "DISABLE" : "ENABLE") + ";");
+}
+async function resetUserPwUi(u) {
+  const np = prompt("Enter new password for user '" + u + "':");
+  if (!np) return;
+  await runGovSql("ALTER USER " + u + " WITH PASSWORD '" + np.replace(/'/g, "''") + "';");
+}
+async function dropUserUi(u) {
+  await runGovSql("DROP USER IF EXISTS " + u + ";");
+}
+async function createRoleUi() {
+  const r = document.getElementById('newRoleName').value.trim();
+  if (!r) return;
+  await runGovSql("CREATE ROLE " + r + ";");
+  document.getElementById('newRoleName').value = '';
+}
+async function grantRoleHierUi() {
+  const p = document.getElementById('hierParent').value.trim();
+  const c = document.getElementById('hierChild').value.trim();
+  if (!p || !c) return;
+  await runGovSql("GRANT " + p + " TO " + c + ";");
+}
+async function grantPrivUi(isRevoke) {
+  const role = document.getElementById('grRole').value.trim();
+  const priv = document.getElementById('grPriv').value;
+  const scope = document.getElementById('grScope').value;
+  const tgt = document.getElementById('grTarget').value.trim();
+  const cols = document.getElementById('grCols').value.trim();
+  if (!role) return;
+  const verb = isRevoke ? "REVOKE " : "GRANT ";
+  const prep = isRevoke ? " FROM " : " TO ";
+  let sql = "";
+  if (scope === 'DATABASE') sql = verb + priv + " ON DATABASE " + (tgt || "default") + prep + role + ";";
+  else if (scope === 'SCHEMA') sql = verb + priv + " ON SCHEMA " + (tgt || "public") + prep + role + ";";
+  else if (scope === 'COLUMNS' && cols) sql = "GRANT SELECT (" + cols + ") ON " + tgt + " TO " + role + ";";
+  else sql = verb + priv + " ON " + tgt + prep + role + ";";
+  await runGovSql(sql);
+}
+async function createRlsUi() {
+  const n = document.getElementById('rlsName').value.trim();
+  const r = document.getElementById('rlsRole').value.trim();
+  const t = document.getElementById('rlsTable').value.trim();
+  const p = document.getElementById('rlsPred').value.trim();
+  if (!n || !r || !t || !p) return;
+  await runGovSql("CREATE POLICY " + n + " ON " + t + " FOR " + r + " USING (" + p + ");");
+}
+async function setTableTagUi() {
+  const t = document.getElementById('tagTable').value.trim();
+  const kv = document.getElementById('tagKv').value.trim();
+  if (!t || !kv.includes('=')) return;
+  const [k, v] = kv.split('=');
+  await runGovSql("ALTER TABLE " + t + " SET TAGS ('" + k.trim() + "' = '" + v.trim() + "');");
 }
 function toggleAutoRefresh() {
   autoRefresh = !autoRefresh;
@@ -1008,6 +1202,15 @@ async function refreshGovernance() {
 }
 function renderGovernance() {
   const g = state.govOverview || {};
+  const users = g.users || [];
+  document.getElementById('userCountPill').textContent = users.length + ' users';
+  document.getElementById('govUsersTable').innerHTML = '<table class="tbl"><thead><tr><th>Username</th><th>Type</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead><tbody>' +
+    (users.map(u => '<tr><td><b>' + esc(u.username) + '</b></td><td><span class="pill ' + (u.account_type === 'SYSTEM' ? 'blue' : 'green') + '">' + esc(u.account_type) + '</span></td><td><code>' + esc(u.role) + '</code></td><td><span class="pill ' + (u.enabled ? 'green' : 'red') + '">' + (u.enabled ? 'ACTIVE' : 'DISABLED') + '</span></td><td>' +
+      '<button class="btn sec sm" onclick="toggleUserEnabledUi(\'' + esc(u.username) + '\',' + (!!u.enabled) + ')">' + (u.enabled ? 'Disable' : 'Enable') + '</button> ' +
+      '<button class="btn sec sm" onclick="resetUserPwUi(\'' + esc(u.username) + '\')">Reset PW</button> ' +
+      '<button class="btn red sm" onclick="dropUserUi(\'' + esc(u.username) + '\')">Drop</button></td></tr>').join('') ||
+      '<tr><td colspan="5" style="color:var(--muted)">No local users created yet. Use the form on the left to add System Admins or Database Users.</td></tr>') +
+    '</tbody></table>';
   const memberships = g.role_memberships || {};
   document.getElementById('govRoles').innerHTML =
     '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">' + (g.roles || []).map(r => '<span class="pill blue">' + esc(r) + '</span>').join('') + '</div>' +

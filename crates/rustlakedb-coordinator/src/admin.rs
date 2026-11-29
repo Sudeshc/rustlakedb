@@ -79,6 +79,8 @@ pub fn build_control_plane_router(coord: Arc<Coordinator>) -> Router {
         .route("/v1/cdc/{table}", post(ingest_cdc_http))
         .route("/v1/traces", get(get_traces_http))
         .route("/v1/governance/overview", get(get_governance_overview_http))
+        .route("/v1/governance/users", get(get_users_http))
+        .route("/v1/auth/login", post(auth_login_http))
         .route("/v1/governance/lineage", get(get_lineage_http))
         .route("/v1/governance/tags", get(get_tags_http))
         .route("/v1/governance/audit", get(get_audit_http))
@@ -229,10 +231,11 @@ async fn resolve_http_session(
 ) -> std::result::Result<SessionContext, String> {
     let has_jwks = coord.governance.has_jwks();
     let hs_secret = coord.governance.jwt_secret();
-    if has_jwks || hs_secret.is_some() {
-        let auth = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if has_jwks || hs_secret.is_some() || auth_header.is_some() {
+        let auth = auth_header
             .ok_or_else(|| "missing Authorization: Bearer <jwt> header".to_string())?;
         let token = auth
             .strip_prefix("Bearer ")
@@ -244,9 +247,8 @@ async fn resolve_http_session(
                 Err(_) => {}
             }
         }
-        if let Some(secret) = hs_secret {
-            return verify_jwt_hs256(&secret, token).map_err(|e| e.to_string());
-        }
+        let secret = hs_secret.unwrap_or_else(|| coord.governance.effective_jwt_secret());
+        return verify_jwt_hs256(&secret, token).map_err(|e| e.to_string());
     }
     Ok(SessionContext::for_user(fallback_user))
 }
@@ -902,6 +904,82 @@ async fn get_governance_overview_http(State(coord): State<Arc<Coordinator>>) -> 
         coord.governance.hydrate_from_catalog(gov);
     }
     Json(coord.governance.governance_overview_snapshot())
+}
+
+async fn get_users_http(State(coord): State<Arc<Coordinator>>) -> Json<Value> {
+    if let Ok(gov) = coord.catalog.get_governance().await {
+        coord.governance.hydrate_from_catalog(gov);
+    }
+    let users = coord.governance.list_users_redacted();
+    Json(json!({ "count": users.len(), "users": users }))
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+/// Control Plane Sign-In (`POST /v1/auth/login`, Wave 43):
+/// Verifies `(username, password)` against Raft-replicated SCRAM-SHA-256 verifiers and issues a
+/// signed HS256 JWT carrying the user's identity & role for the Unified Console, REST, and MCP!
+async fn auth_login_http(
+    State(coord): State<Arc<Coordinator>>,
+    Json(req): Json<LoginRequest>,
+) -> (StatusCode, Json<Value>) {
+    if let Ok(gov) = coord.catalog.get_governance().await {
+        coord.governance.hydrate_from_catalog(gov);
+    }
+    match coord
+        .governance
+        .verify_user_password(&req.username, &req.password)
+    {
+        Ok(acct) => {
+            let token = coord.governance.issue_user_jwt(&acct);
+            let sess = SessionContext::with_groups(
+                &acct.username,
+                &acct.role,
+                vec![acct.role.clone()],
+            );
+            let is_admin = sess.is_security_admin()
+                || coord.governance.effective_roles(&sess).iter().any(|r| {
+                    r.eq_ignore_ascii_case("securityadmin")
+                        || r.eq_ignore_ascii_case("admin")
+                        || r.eq_ignore_ascii_case("postgres")
+                });
+            coord
+                .governance
+                .record_audit(&acct.username, "LOGIN", "console", "OK");
+            let _ = coord
+                .catalog
+                .apply_governance(rustlakedb_catalog::GovernanceOp::RecordAudit(
+                    crate::security::make_persisted_audit(
+                        &sess, "LOGIN", "console", "OK", "AUTH",
+                    ),
+                ))
+                .await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "authenticated",
+                    "token": token,
+                    "username": acct.username,
+                    "role": acct.role,
+                    "account_type": acct.account_type,
+                    "is_security_admin": is_admin,
+                })),
+            )
+        }
+        Err(e) => {
+            coord
+                .governance
+                .record_audit(&req.username, "LOGIN", "console", "DENIED (28P01)");
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": e.to_string() })),
+            )
+        }
+    }
 }
 
 async fn get_table_health_http(

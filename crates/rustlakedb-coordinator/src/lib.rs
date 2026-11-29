@@ -855,6 +855,9 @@ impl Coordinator {
             return Box::pin(self.execute_sql_traced("SHOW FEATURE VIEWS", branch, session, trace_id))
                 .await;
         }
+        if lower.contains("system.users") && lower.starts_with("select ") {
+            return Box::pin(self.execute_sql_traced("SHOW USERS", branch, session, trace_id)).await;
+        }
 
         // Wave 37: `SHOW VIEWS` catalog inspection
         if lower == "show views" {
@@ -3890,6 +3893,219 @@ impl Coordinator {
                             ("source_table".into(), ScalarValue::Utf8(f.source_table)),
                             ("query_sql".into(), ScalarValue::Utf8(f.query_sql)),
                             ("created_by".into(), ScalarValue::Utf8(f.created_by)),
+                        ])
+                    })
+                    .collect();
+                let n = rows.len();
+                Ok(QueryExecutionResult {
+                    command_tag: format!("SELECT {n}"),
+                    dag: None,
+                    batch: RowBatch::new(cols, rows),
+                    stats: QueryExecutionStats::default(),
+                })
+            }
+            PlannedCommand::CreateUser {
+                username,
+                password,
+                role,
+                account_type,
+            } => {
+                self.governance
+                    .require_security_admin(session, "CREATE USER", &username)?;
+                let (salt_b64, iterations, stored_key_b64, server_key_b64) =
+                    crate::security::GovernanceState::derive_scram_verifier(&password);
+                let acct = rustlakedb_catalog::PersistedUserAccount {
+                    username: username.clone(),
+                    role: role.clone(),
+                    account_type: account_type.clone(),
+                    enabled: true,
+                    salt_b64,
+                    iterations,
+                    stored_key_b64,
+                    server_key_b64,
+                    created_by: session.user.clone(),
+                    created_ms: security::epoch_ms(),
+                };
+                self.governance.upsert_user(acct.clone());
+                let _ = self
+                    .catalog
+                    .apply_governance(rustlakedb_catalog::GovernanceOp::CreateRole(role.clone()))
+                    .await;
+                let _ = self
+                    .catalog
+                    .apply_governance(rustlakedb_catalog::GovernanceOp::CreateRole(
+                        username.clone(),
+                    ))
+                    .await;
+                if !username.eq_ignore_ascii_case(&role) {
+                    let _ = self
+                        .catalog
+                        .apply_governance(rustlakedb_catalog::GovernanceOp::GrantRoleToRole {
+                            parent_role: role.clone(),
+                            child_role: username.clone(),
+                        })
+                        .await;
+                }
+                let _ = self
+                    .catalog
+                    .apply_governance(rustlakedb_catalog::GovernanceOp::UpsertUser(acct))
+                    .await;
+                let target = format!("{username} (type={account_type}, role={role})");
+                self.governance
+                    .record_audit(&session.user, "CREATE USER", &target, "OK");
+                let _ = self
+                    .catalog
+                    .apply_governance(rustlakedb_catalog::GovernanceOp::RecordAudit(
+                        security::make_persisted_audit(session, "CREATE USER", &target, "OK", "SQL"),
+                    ))
+                    .await;
+                Ok(QueryExecutionResult {
+                    command_tag: format!("CREATE USER {username}"),
+                    dag: None,
+                    batch: RowBatch::default(),
+                    stats: QueryExecutionStats::default(),
+                })
+            }
+            PlannedCommand::AlterUser {
+                username,
+                password,
+                role,
+                enabled,
+            } => {
+                self.governance
+                    .require_security_admin(session, "ALTER USER", &username)?;
+                if let Ok(gov) = self.catalog.get_governance().await {
+                    self.governance.hydrate_from_catalog(gov);
+                }
+                let mut acct = self.governance.get_user(&username).ok_or_else(|| {
+                    RustLakeError::Catalog(format!("user '{username}' does not exist"))
+                })?;
+                if let Some(pw) = password {
+                    let (salt_b64, iterations, stored_key_b64, server_key_b64) =
+                        crate::security::GovernanceState::derive_scram_verifier(&pw);
+                    acct.salt_b64 = salt_b64;
+                    acct.iterations = iterations;
+                    acct.stored_key_b64 = stored_key_b64;
+                    acct.server_key_b64 = server_key_b64;
+                }
+                if let Some(new_role) = role {
+                    acct.role = new_role.clone();
+                    let _ = self
+                        .catalog
+                        .apply_governance(rustlakedb_catalog::GovernanceOp::CreateRole(
+                            new_role.clone(),
+                        ))
+                        .await;
+                    if !username.eq_ignore_ascii_case(&new_role) {
+                        let _ = self
+                            .catalog
+                            .apply_governance(rustlakedb_catalog::GovernanceOp::GrantRoleToRole {
+                                parent_role: new_role,
+                                child_role: username.clone(),
+                            })
+                            .await;
+                    }
+                }
+                if let Some(en) = enabled {
+                    acct.enabled = en;
+                }
+                self.governance.upsert_user(acct.clone());
+                let _ = self
+                    .catalog
+                    .apply_governance(rustlakedb_catalog::GovernanceOp::UpsertUser(acct))
+                    .await;
+                self.governance
+                    .record_audit(&session.user, "ALTER USER", &username, "OK");
+                let _ = self
+                    .catalog
+                    .apply_governance(rustlakedb_catalog::GovernanceOp::RecordAudit(
+                        security::make_persisted_audit(session, "ALTER USER", &username, "OK", "SQL"),
+                    ))
+                    .await;
+                Ok(QueryExecutionResult {
+                    command_tag: format!("ALTER USER {username}"),
+                    dag: None,
+                    batch: RowBatch::default(),
+                    stats: QueryExecutionStats::default(),
+                })
+            }
+            PlannedCommand::DropUser {
+                username,
+                if_exists,
+            } => {
+                self.governance
+                    .require_security_admin(session, "DROP USER", &username)?;
+                if let Ok(gov) = self.catalog.get_governance().await {
+                    self.governance.hydrate_from_catalog(gov);
+                }
+                if !self.governance.drop_user(&username) && !if_exists {
+                    return Err(RustLakeError::Catalog(format!(
+                        "user '{username}' does not exist"
+                    )));
+                }
+                let _ = self
+                    .catalog
+                    .apply_governance(rustlakedb_catalog::GovernanceOp::DropUser(
+                        username.clone(),
+                    ))
+                    .await;
+                self.governance
+                    .record_audit(&session.user, "DROP USER", &username, "OK");
+                let _ = self
+                    .catalog
+                    .apply_governance(rustlakedb_catalog::GovernanceOp::RecordAudit(
+                        security::make_persisted_audit(session, "DROP USER", &username, "OK", "SQL"),
+                    ))
+                    .await;
+                Ok(QueryExecutionResult {
+                    command_tag: format!("DROP USER {username}"),
+                    dag: None,
+                    batch: RowBatch::default(),
+                    stats: QueryExecutionStats::default(),
+                })
+            }
+            PlannedCommand::ShowUsers => {
+                if let Ok(gov) = self.catalog.get_governance().await {
+                    self.governance.hydrate_from_catalog(gov);
+                }
+                let users = self.governance.list_users_redacted();
+                let cols = vec![
+                    "username".into(),
+                    "account_type".into(),
+                    "role".into(),
+                    "enabled".into(),
+                    "created_by".into(),
+                ];
+                let rows: Vec<BTreeMap<String, ScalarValue>> = users
+                    .into_iter()
+                    .map(|u| {
+                        BTreeMap::from([
+                            (
+                                "username".into(),
+                                ScalarValue::Utf8(
+                                    u["username"].as_str().unwrap_or("").to_string(),
+                                ),
+                            ),
+                            (
+                                "account_type".into(),
+                                ScalarValue::Utf8(
+                                    u["account_type"].as_str().unwrap_or("DATABASE").to_string(),
+                                ),
+                            ),
+                            (
+                                "role".into(),
+                                ScalarValue::Utf8(u["role"].as_str().unwrap_or("").to_string()),
+                            ),
+                            (
+                                "enabled".into(),
+                                ScalarValue::Bool(u["enabled"].as_bool().unwrap_or(true)),
+                            ),
+                            (
+                                "created_by".into(),
+                                ScalarValue::Utf8(
+                                    u["created_by"].as_str().unwrap_or("").to_string(),
+                                ),
+                            ),
                         ])
                     })
                     .collect();
